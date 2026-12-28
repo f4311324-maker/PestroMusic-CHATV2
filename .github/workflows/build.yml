@@ -168,8 +168,20 @@ jobs:
           if [[ ! -f "$LIBOPUS_DIR/CMakeLists.txt" ]]; then
             rm -rf "$LIBOPUS_DIR"
             mkdir -p "$(dirname "$LIBOPUS_DIR")"
-            git clone --filter=blob:none https://github.com/xiph/opus.git "$LIBOPUS_DIR"
-            git -C "$LIBOPUS_DIR" checkout --detach 8b2545e
+            # Use the exact upstream Opus commit expected by this project.
+            # Fetch the pinned object and reset to it instead of using
+            # `git checkout --detach`, which failed in the previous workflow.
+            OPUS_COMMIT="a8b2545eec71e0f53ecead2d583e7b6baa42684d"
+            git clone --filter=blob:none --no-checkout \
+              https://github.com/xiph/opus.git "$LIBOPUS_DIR"
+            git -C "$LIBOPUS_DIR" fetch --no-tags --depth=1 origin "$OPUS_COMMIT"
+            git -C "$LIBOPUS_DIR" reset --hard FETCH_HEAD
+
+            ACTUAL_OPUS_COMMIT="$(git -C "$LIBOPUS_DIR" rev-parse HEAD)"
+            [[ "$ACTUAL_OPUS_COMMIT" == "$OPUS_COMMIT" ]] || {
+              echo "libopus commit doğrulanamadı: $ACTUAL_OPUS_COMMIT" >&2
+              exit 1
+            }
           fi
 
       - name: APK imzalama anahtarını hazırla
