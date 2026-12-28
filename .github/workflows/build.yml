@@ -1,1 +1,299 @@
+name: Pestro Music Android APK
 
+on:
+  workflow_dispatch:
+    inputs:
+      source_zip:
+        description: "İsteğe bağlı: Depoya yüklediğin kaynak ZIP dosyasının yolu (örn. PestroMusic-GitHub-Ready.zip)"
+        required: false
+        type: string
+        default: ""
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pestro-music-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-android:
+    name: Build Pestro Music APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Desteklenen iki yükleme biçimi:
+      # 1) Kaynak dosyaları doğrudan GitHub deposunun ana dizinine yüklemek.
+      # 2) Kaynak ZIP dosyasını depoya yüklemek. ZIP adı sabit değildir.
+      - name: Android projesini bul veya ZIP'ten çıkar
+        id: project
+        shell: bash
+        env:
+          SOURCE_ZIP_INPUT: ${{ inputs.source_zip }}
+        run: |
+          set -Eeuo pipefail
+
+          WORKSPACE="$GITHUB_WORKSPACE"
+          EXTRACT_DIR="$RUNNER_TEMP/pestro-source"
+
+          find_project() {
+            local search_root="$1"
+            local settings_file
+            local candidate
+
+            while IFS= read -r -d '' settings_file; do
+              candidate="${settings_file%/settings.gradle.kts}"
+              if [[ -f "$candidate/gradlew" && -f "$candidate/androidApp/build.gradle.kts" ]]; then
+                printf '%s\n' "$candidate"
+                return 0
+              fi
+            done < <(
+              find "$search_root" \
+                -type d \( -name .git -o -name .gradle -o -name build \) -prune -o \
+                -type f -name settings.gradle.kts -print0
+            )
+            return 1
+          }
+
+          # Önce kaynak dosyaları doğrudan depoya yüklenmiş mi kontrol et.
+          if PROJECT_DIR="$(find_project "$WORKSPACE")"; then
+            echo "Kaynak proje doğrudan depoda bulundu: $PROJECT_DIR"
+          else
+            ZIP_PATH="${SOURCE_ZIP_INPUT:-}"
+
+            # Manuel yol verilmediyse depodaki ZIP dosyalarını otomatik bul.
+            if [[ -n "$ZIP_PATH" ]]; then
+              [[ "$ZIP_PATH" = /* ]] || ZIP_PATH="$WORKSPACE/$ZIP_PATH"
+              [[ -f "$ZIP_PATH" ]] || {
+                echo "Belirtilen ZIP bulunamadı: $ZIP_PATH" >&2
+                exit 1
+              }
+            else
+              mapfile -d '' ZIP_FILES < <(
+                find "$WORKSPACE" -maxdepth 5 -type f -iname '*.zip' \
+                  ! -path '*/.git/*' -print0 | sort -z
+              )
+
+              if [[ "${#ZIP_FILES[@]}" -eq 0 ]]; then
+                echo "Android kaynak projesi bulunamadı. settings.gradle.kts, gradlew ve androidApp/ klasörlerini depoya yükle veya kaynak ZIP dosyasını depoya ekle." >&2
+                exit 1
+              fi
+
+              if [[ "${#ZIP_FILES[@]}" -eq 1 ]]; then
+                ZIP_PATH="${ZIP_FILES[0]}"
+              else
+                PESTRO_MATCHES=()
+                OTHER_SOURCE_MATCHES=()
+                for file in "${ZIP_FILES[@]}"; do
+                  base="$(basename "$file" | tr '[:upper:]' '[:lower:]')"
+                  if [[ "$base" == *pestro* ]]; then
+                    PESTRO_MATCHES+=("$file")
+                  elif [[ "$base" == *metrolist* || "$base" == *android*source* ]]; then
+                    OTHER_SOURCE_MATCHES+=("$file")
+                  fi
+                done
+
+                if [[ "${#PESTRO_MATCHES[@]}" -eq 1 ]]; then
+                  ZIP_PATH="${PESTRO_MATCHES[0]}"
+                elif [[ "${#PESTRO_MATCHES[@]}" -eq 0 && "${#OTHER_SOURCE_MATCHES[@]}" -eq 1 ]]; then
+                  ZIP_PATH="${OTHER_SOURCE_MATCHES[0]}"
+                else
+                  echo "Birden fazla olası kaynak ZIP bulundu; hangisinin kullanılacağını seçemiyorum:" >&2
+                  printf ' - %s\n' "${ZIP_FILES[@]}" >&2
+                  echo "Actions > Run workflow > source_zip alanına doğru ZIP yolunu yaz." >&2
+                  exit 1
+                fi
+              fi
+            fi
+
+            echo "Kaynak ZIP bulundu: $ZIP_PATH"
+            rm -rf "$EXTRACT_DIR"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ZIP_PATH" -d "$EXTRACT_DIR"
+
+            PROJECT_DIR="$(find_project "$EXTRACT_DIR")" || {
+              echo "ZIP açıldı fakat içinde settings.gradle.kts, gradlew ve androidApp/build.gradle.kts bulunan Android proje kökü bulunamadı." >&2
+              echo "ZIP'in içine başka bir ZIP koyma; gerçek proje dosyalarını veya kaynak ZIP'i yükle." >&2
+              exit 1
+            }
+            echo "ZIP içindeki proje bulundu: $PROJECT_DIR"
+          fi
+
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Java 25 kur
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Gradle önbelleğini ayarla
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Android SDK araçlarını kur
+        uses: android-actions/setup-android@v4
+
+      - name: Android API 37.2 ve Build Tools kur
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          android --sdk="$ANDROID_HOME" --no-metrics sdk install \
+            platforms/android-37.2 \
+            build-tools/36.0.0 \
+            platform-tools
+
+      # Özel kaynak ZIP'i Git submodule içeriklerini taşımadığı için gerekli kaynakları geri getir.
+      - name: ZIP'te bulunmayan kaynak bağımlılıklarını tamamla
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [[ ! -s metroproto/listentogether.proto ]]; then
+            rm -rf metroproto
+            git clone --depth 1 https://github.com/MetrolistGroup/metroproto.git metroproto
+          fi
+
+          LIBOPUS_DIR="opusDecoder/src/main/jni/libopus"
+          if [[ ! -f "$LIBOPUS_DIR/CMakeLists.txt" ]]; then
+            rm -rf "$LIBOPUS_DIR"
+            mkdir -p "$(dirname "$LIBOPUS_DIR")"
+            git clone --filter=blob:none https://github.com/xiph/opus.git "$LIBOPUS_DIR"
+            git -C "$LIBOPUS_DIR" checkout --detach 8b2545e
+          fi
+
+      - name: APK imzalama anahtarını hazırla
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.PESTRO_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD_SECRET: ${{ secrets.PESTRO_KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.PESTRO_KEY_ALIAS }}
+          KEY_PASSWORD_SECRET: ${{ secrets.PESTRO_KEY_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+
+          KEYSTORE_PATH="$RUNNER_TEMP/pestro-release.p12"
+
+          if [[ -n "${KEYSTORE_BASE64:-}" ]]; then
+            [[ -n "${KEYSTORE_PASSWORD_SECRET:-}" ]] || { echo "PESTRO_KEYSTORE_PASSWORD secret eksik." >&2; exit 1; }
+            [[ -n "${KEY_ALIAS_SECRET:-}" ]] || { echo "PESTRO_KEY_ALIAS secret eksik." >&2; exit 1; }
+
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            KEYSTORE_PASSWORD="$KEYSTORE_PASSWORD_SECRET"
+            KEY_ALIAS="$KEY_ALIAS_SECRET"
+            KEY_PASSWORD="${KEY_PASSWORD_SECRET:-$KEYSTORE_PASSWORD_SECRET}"
+            SIGNING_MODE="kalıcı"
+          else
+            KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
+            KEY_ALIAS="pestro"
+            KEY_PASSWORD="$KEYSTORE_PASSWORD"
+
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -keypass "$KEY_PASSWORD" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 3072 \
+              -validity 10000 \
+              -dname "CN=Pestro Music, O=Pestro, C=TR" \
+              -noprompt
+            SIGNING_MODE="geçici"
+          fi
+
+          {
+            echo "KEYSTORE_PATH=$KEYSTORE_PATH"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+          echo "mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
+
+      - name: Pestro Music FOSS Release APK derle
+        id: build
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          chmod +x ./gradlew
+
+          ./gradlew \
+            :androidApp:assembleFossRelease \
+            --no-daemon \
+            --no-configuration-cache \
+            --stacktrace \
+            --max-workers=2
+
+          APP_VERSION="$(sed -n 's/^appVersion=//p' gradle.properties | head -n 1)"
+          [[ -n "$APP_VERSION" ]] || {
+            echo "gradle.properties içinde appVersion bulunamadı." >&2
+            exit 1
+          }
+          echo "version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: APK dosyasını topla ve imzayı doğrula
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          set -Eeuo pipefail
+
+          APK_DIR="androidApp/build/outputs/apk/foss/release"
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST_DIR"
+
+          python3 scripts/collect_android_apks.py \
+            "$APK_DIR" "$DIST_DIR" "$APP_VERSION" foss
+
+          mv "$DIST_DIR/Metrolist-foss.apk" "$GITHUB_WORKSPACE/Pestro-Music.apk"
+
+          APK_SIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print | sort -V | tail -n 1)"
+          [[ -x "$APK_SIGNER" ]] || {
+            echo "Android apksigner aracı bulunamadı." >&2
+            exit 1
+          }
+          "$APK_SIGNER" verify --verbose --print-certs "$GITHUB_WORKSPACE/Pestro-Music.apk"
+
+      - name: Derleme özetini yaz
+        if: success()
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.build.outputs.version }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          {
+            echo "## Pestro Music APK hazır"
+            echo
+            echo "- Uygulama: Pestro Music"
+            echo "- Paket kimliği: com.pestro.music"
+            echo "- Sürüm: $APP_VERSION"
+            echo "- Derleme: FOSS Release"
+            echo "- İmzalama: $SIGNING_MODE anahtar"
+            if [[ "$SIGNING_MODE" == "geçici" ]]; then
+              echo "- Uyarı: Geçici anahtar her çalıştırmada değişir. Sonraki APK mevcut kurulumun üzerine güncellenemez; aynı anahtarla imzalama için PESTRO_KEYSTORE_* GitHub Secrets ayarlanmalıdır."
+            fi
+            echo
+            echo "Pestro-Music.apk dosyasını bu çalıştırmanın Artifacts bölümünden indir."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pestro Music APK dosyasını yayınla
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pestro-Music-APK
+          path: Pestro-Music.apk
+          if-no-files-found: error
+          retention-days: 14
